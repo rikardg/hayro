@@ -601,7 +601,7 @@ pub(crate) fn find_last_xref_pos(data: &[u8]) -> Option<usize> {
     finder.jump(pos);
     finder.forward_tag(needle)?;
     finder.skip_white_spaces_and_comments();
-    finder.read_without_context::<i32>()?.try_into().ok()
+    finder.read_without_context::<i64>()?.try_into().ok()
 }
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -660,16 +660,16 @@ struct XRefEntry {
 }
 
 impl XRefEntry {
-    pub(crate) fn read(data: &[u8]) -> Option<Self> {
+    pub(crate) fn read(data: &[u8], file_len: usize) -> Option<Self> {
         #[inline(always)]
-        fn parse_u32(data: &[u8]) -> Option<u32> {
-            let mut accum = 0_u32;
+        fn parse_u64(data: &[u8]) -> Option<u64> {
+            let mut accum = 0_u64;
 
             for byte in data {
                 accum = accum.checked_mul(10)?;
 
                 match *byte {
-                    b'0'..=b'9' => accum = accum.checked_add((*byte - b'0') as u32)?,
+                    b'0'..=b'9' => accum = accum.checked_add((*byte - b'0') as u64)?,
                     _ => return None,
                 }
             }
@@ -677,8 +677,8 @@ impl XRefEntry {
             Some(accum)
         }
 
-        let offset = parse_u32(&data[0..10])? as usize;
-        let gen_number = i32::try_from(parse_u32(&data[11..16])?).ok()?;
+        let offset = object_place(parse_u64(&data[0..10])?, file_len)?;
+        let gen_number = i32::try_from(parse_u64(&data[11..16])?).ok()?;
 
         let used = data[17] == b'n';
 
@@ -762,13 +762,16 @@ fn populate_from_xref_table<'a>(
 
     let mut max_obj = 0;
 
-    if let Some(prev) = trailer.get::<i32>(PREV) {
-        populate_xref_impl_inner(data, prev as usize, insert_map, visited)?;
+    if let Some(prev) = trailer.get::<i64>(PREV).and_then(|p| table_place(p, data)) {
+        populate_xref_impl_inner(data, prev, insert_map, visited)?;
     }
 
     // In hybrid files, `XRefStm` entries override `Prev` ones.
-    if let Some(xref_stm) = trailer.get::<i32>(XREF_STM) {
-        populate_xref_impl_inner(data, xref_stm as usize, insert_map, visited)?;
+    if let Some(xref_stm) = trailer
+        .get::<i64>(XREF_STM)
+        .and_then(|p| table_place(p, data))
+    {
+        populate_xref_impl_inner(data, xref_stm, insert_map, visited)?;
     }
 
     while let Some(header) = reader.read_without_context::<SubsectionHeader>() {
@@ -780,7 +783,7 @@ fn populate_from_xref_table<'a>(
         for obj_number in start..end {
             max_obj = max(max_obj, obj_number);
             let bytes = reader.read_bytes(XREF_ENTRY_LEN)?;
-            let entry = XRefEntry::read(bytes)?;
+            let entry = XRefEntry::read(bytes, data.len())?;
 
             // Entries beyond `Size` are not ignored.
             if entry.used {
@@ -805,8 +808,12 @@ fn populate_from_xref_stream<'a>(
         .read_with_context::<IndirectObject<Stream<'_>>>(&ReaderContext::dummy())?
         .get();
 
-    if let Some(prev) = stream.dict().get::<i32>(PREV) {
-        let _ = populate_xref_impl_inner(data, prev as usize, insert_map, visited)?;
+    if let Some(prev) = stream
+        .dict()
+        .get::<i64>(PREV)
+        .and_then(|p| table_place(p, data))
+    {
+        let _ = populate_xref_impl_inner(data, prev, insert_map, visited)?;
     }
 
     let size = stream.dict().get::<u32>(SIZE)?;
@@ -831,6 +838,7 @@ fn populate_from_xref_stream<'a>(
                 f1_len,
                 f2_len,
                 f3_len,
+                data.len(),
                 insert_map,
             )?;
         }
@@ -842,6 +850,7 @@ fn populate_from_xref_stream<'a>(
             f1_len,
             f2_len,
             f3_len,
+            data.len(),
             insert_map,
         )?;
     }
@@ -849,24 +858,28 @@ fn populate_from_xref_stream<'a>(
     Some(stream.dict().data())
 }
 
-fn xref_stream_num(data: &[u8]) -> Option<u32> {
-    Some(match data.len() {
-        0 => return None,
-        1 => u8::from_be(data[0]) as u32,
-        2 => u16::from_be_bytes(data[0..2].try_into().ok()?) as u32,
-        3 => u32::from_be_bytes([0, data[0], data[1], data[2]]),
-        4 => u32::from_be_bytes(data[0..4].try_into().ok()?),
-        8 => {
-            if let Ok(num) = u32::try_from(u64::from_be_bytes(data[0..8].try_into().ok()?)) {
-                return Some(num);
-            } else {
-                return None;
-            }
-        }
-        _n => {
-            return None;
-        }
-    })
+// Places too large for an `i32` or `u32` are used in large files only: elsewhere they are damage,
+// and refused.
+fn table_place(place: i64, data: &[u8]) -> Option<usize> {
+    match i32::try_from(place) {
+        Ok(place) => Some(place as usize),
+        Err(_) => usize::try_from(place).ok().filter(|p| *p < data.len()),
+    }
+}
+
+fn object_place(place: u64, file_len: usize) -> Option<usize> {
+    let small = u32::try_from(place).is_ok();
+    usize::try_from(place)
+        .ok()
+        .filter(|p| small || *p < file_len)
+}
+
+fn xref_stream_num(data: &[u8]) -> Option<u64> {
+    if data.is_empty() || data.len() > size_of::<u64>() {
+        return None;
+    }
+
+    Some(data.iter().fold(0, |num, byte| num << 8 | *byte as u64))
 }
 
 fn xref_stream_subsection<'a>(
@@ -876,6 +889,7 @@ fn xref_stream_subsection<'a>(
     f1_len: u8,
     f2_len: u8,
     f3_len: u8,
+    file_len: usize,
     insert_map: &mut XrefMap,
 ) -> Option<()> {
     for i in 0..num_elements {
@@ -895,32 +909,32 @@ fn xref_stream_subsection<'a>(
             1 => {
                 let offset = if f2_len > 0 {
                     let data = xref_reader.read_bytes(f2_len as usize)?;
-                    xref_stream_num(data)?
+                    object_place(xref_stream_num(data)?, file_len)?
                 } else {
                     0
                 };
 
                 let gen_number = if f3_len > 0 {
                     let data = xref_reader.read_bytes(f3_len as usize)?;
-                    xref_stream_num(data)?
+                    u32::try_from(xref_stream_num(data)?).ok()?
                 } else {
                     0
                 };
 
                 insert_map.insert(
                     ObjectIdentifier::new(obj_number, gen_number as i32),
-                    EntryType::Normal(offset as usize),
+                    EntryType::Normal(offset),
                 );
             }
             2 => {
                 let obj_stream_number = {
                     let data = xref_reader.read_bytes(f2_len as usize)?;
-                    xref_stream_num(data)?
+                    u32::try_from(xref_stream_num(data)?).ok()?
                 };
                 let gen_number = 0;
                 let index = if f3_len > 0 {
                     let data = xref_reader.read_bytes(f3_len as usize)?;
-                    xref_stream_num(data)?
+                    u32::try_from(xref_stream_num(data)?).ok()?
                 } else {
                     0
                 };
@@ -1150,9 +1164,80 @@ mod tests {
     fn xref_stream_subsection_rejects_overflowing_object_number() {
         let data = [1, 0, 1, 0];
         let mut xref_map = FxHashMap::default();
-        let result =
-            xref_stream_subsection(&mut Reader::new(&data), u32::MAX, 2, 1, 1, 0, &mut xref_map);
+        let result = xref_stream_subsection(
+            &mut Reader::new(&data),
+            u32::MAX,
+            2,
+            1,
+            1,
+            0,
+            9,
+            &mut xref_map,
+        );
         assert!(result.is_none());
         assert!(xref_map.contains_key(&ObjectIdentifier::new(u32::MAX, 0)));
+    }
+
+    /// Reads a PDF whose second part, with a page, starts over 4 GB in. `part`
+    /// gets where it starts, and gives it and where its table is.
+    #[cfg(target_pointer_width = "64")]
+    fn page_width_far_in(part: impl Fn(usize) -> (Vec<u8>, usize)) -> f32 {
+        const FIRST: usize = 2_300_000_000;
+        const SECOND: usize = 4_400_000_000;
+        let catalog = "1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+        let pages = "2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n";
+        let (second, table) = part(SECOND);
+        let mut data = vec![0; SECOND + second.len()];
+        let at = FIRST - catalog.len() - pages.len();
+        let next = at + catalog.len();
+        let first = format!(
+            "{catalog}{pages}xref\n1 2\n{at:010} 00000 n \n{next:010} 00000 n \ntrailer\n<< /Size 3 /Root 1 0 R >>\n"
+        );
+        data[at..at + first.len()].copy_from_slice(first.as_bytes());
+        data[SECOND..].copy_from_slice(&second);
+        assert_eq!(find_last_xref_pos(&data), Some(table));
+
+        let xref = root_xref(data.into(), b"").unwrap();
+        let page = xref.get::<Dict<'_>>(ObjectIdentifier::new(3, 0)).unwrap();
+        let Inner::Some(repr) = &xref.0 else {
+            unreachable!()
+        };
+        assert!(!repr.map.get().repaired);
+        page.get::<f32>(b"Width".as_slice()).unwrap()
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_table_reaches_over_4_gb() {
+        let width = page_width_far_in(|start| {
+            let page = "3 0 obj\n<< /Width 7 >>\nendobj\n";
+            let table = start + page.len();
+            let part = format!(
+                "{page}xref\n3 1\n{start:010} 00000 n \ntrailer\n<< /Size 4 /Root 1 0 R /Prev 2300000000 >>\nstartxref\n{table}\n%%EOF"
+            );
+            (part.into_bytes(), table)
+        });
+        assert_eq!(width, 7.0);
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn an_xref_stream_reaches_over_4_gb() {
+        let width = page_width_far_in(|start| {
+            let page = "3 0 obj\n<< /Width 7 >>\nendobj\n";
+            let table = start + page.len();
+            let mut part = format!(
+                "{page}4 0 obj\n<< /Type /XRef /Size 5 /Root 1 0 R /Prev 2300000000 /Index [3 1] /W [1 5 1] /Length 7 >>\nstream\n"
+            )
+            .into_bytes();
+            part.push(1);
+            part.extend_from_slice(&(start as u64).to_be_bytes()[3..]);
+            part.push(0);
+            part.extend_from_slice(
+                format!("\nendstream\nendobj\nstartxref\n{table}\n%%EOF").as_bytes(),
+            );
+            (part, table)
+        });
+        assert_eq!(width, 7.0);
     }
 }
