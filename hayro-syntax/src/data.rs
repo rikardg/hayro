@@ -1,8 +1,8 @@
 use crate::object::ObjectIdentifier;
 use crate::object::Stream;
 use crate::reader::ReaderContext;
-use crate::sync::FxHashMap;
 use crate::sync::{Arc, Mutex, MutexExt};
+use crate::sync::{FxHashMap, FxHashSet};
 use crate::util::SegmentList;
 use crate::xref::ObjectStream;
 use alloc::vec::Vec;
@@ -57,6 +57,9 @@ pub(crate) struct Data {
     // 32 segments are more than enough as we can't have more objects than this.
     object_streams: SegmentList<ObjectStream, 32>,
     map: Mutex<FxHashMap<ObjectIdentifier, usize>>,
+    // The streams that were begun, if each is to be decoded no more than once: who comes while
+    // one is being decoded goes without.
+    begun: Option<Mutex<FxHashSet<ObjectIdentifier>>>,
 }
 
 impl Debug for Data {
@@ -71,7 +74,25 @@ impl Data {
             data,
             object_streams: SegmentList::new(),
             map: Mutex::new(FxHashMap::default()),
+            begun: None,
         }
+    }
+
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    pub(crate) fn for_fetching(&self) -> Self {
+        Self {
+            begun: Some(Mutex::new(FxHashSet::default())),
+            ..Self::new(self.data.clone())
+        }
+    }
+
+    pub(crate) fn is_for_fetching(&self) -> bool {
+        self.begun.is_some()
+    }
+
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    pub(crate) fn begun(&self) -> usize {
+        self.begun.as_ref().map_or(0, |begun| begun.get().len())
     }
 
     pub(crate) fn get(&self) -> &PdfData {
@@ -85,6 +106,12 @@ impl Data {
     ) -> Option<&ObjectStream> {
         if let Some(&idx) = self.map.get().get(&id) {
             return self.object_streams.get(idx);
+        }
+
+        if let Some(begun) = &self.begun
+            && !begun.get().insert(id)
+        {
+            return None;
         }
 
         // Decoding may resolve other objects, so do it without holding the cache lock.

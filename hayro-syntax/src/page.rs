@@ -52,6 +52,8 @@ impl<'a> Pages<'a> {
     ) -> Option<Self> {
         let mut pages = vec![];
         let pages_ctx = PagesContext::new();
+        #[cfg(all(feature = "std", not(target_family = "wasm")))]
+        fetch_pages(pages_dict, xref);
         resolve_pages(pages_dict, &mut pages, pages_ctx, ctx)?;
 
         Some(Self { pages, xref })
@@ -108,6 +110,130 @@ impl<'a> PageTreeFrame<'a> {
             ctx,
         })
     }
+}
+
+// Reads what `resolve_pages` is about to, many entries at once: in a file that is mapped from a
+// share, each may take a round trip. Nothing read here is kept.
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+fn fetch_pages(pages_dict: &Dict<'_>, xref: &XRef) -> FetchWork {
+    use crate::object::ObjectIdentifier;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use std::thread;
+
+    const THREADS: usize = 16;
+    // As a main thread has: how deep objects may refer to each other depends on it.
+    const STACK: usize = 8 << 20;
+    // Page trees are shallow. A deeper one is left to `resolve_pages`.
+    const MAX_DEPTH: usize = 32;
+
+    fn kids(frame: PageTreeFrame<'_>) -> impl Iterator<Item = ObjectIdentifier> {
+        frame.kids.filter_map(|kid| match kid {
+            MaybeRef::Ref(id) => Some(id.into()),
+            MaybeRef::NotRef(_) => None,
+        })
+    }
+
+    let xref = xref.for_fetching();
+    let ctx = ReaderContext::new(&xref, false);
+    let fetched = AtomicUsize::new(0);
+    let mut work = FetchWork::default();
+
+    let root = pages_dict
+        .obj_id()
+        .and_then(|id| xref.get_with::<Dict<'_>>(id, &ctx))
+        .and_then(|dict| PageTreeFrame::new(&dict, PagesContext::new()));
+    let Some(root) = root else {
+        return work;
+    };
+    let mut visited = FxHashSet::default();
+    let mut level: Vec<_> = kids(root).filter(|id| visited.insert(*id)).collect();
+    let below = Mutex::new((visited, vec![]));
+    let missed = Mutex::new(vec![]);
+
+    let fetch = |id: ObjectIdentifier| {
+        let Some(dict) = xref.get_with::<Dict<'_>>(id, &ctx) else {
+            missed.lock().unwrap().push(id);
+            return;
+        };
+
+        fetched.fetch_add(1, Ordering::Relaxed);
+
+        if dict.get::<Name<'_>>(TYPE).as_deref() == Some(PAGES) {
+            if let Some(frame) = PageTreeFrame::new(&dict, PagesContext::new()) {
+                let (visited, below) = &mut *below.lock().unwrap();
+                below.extend(kids(frame).filter(|id| visited.insert(*id)));
+            }
+        } else {
+            let _ = Page::new(&dict, &PagesContext::new(), &ctx, false);
+        }
+    };
+    let fetch_all = |ids: &[ObjectIdentifier]| {
+        let next = AtomicUsize::new(0);
+        let run = || {
+            while let Some(id) = ids.get(next.fetch_add(1, Ordering::Relaxed)) {
+                fetch(*id);
+            }
+        };
+
+        if ids.len() < 2 {
+            return run();
+        }
+
+        thread::scope(|scope| {
+            for _ in 0..THREADS.min(ids.len()) {
+                if thread::Builder::new()
+                    .stack_size(STACK)
+                    .spawn_scoped(scope, run)
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+    };
+
+    for _ in 0..MAX_DEPTH {
+        if level.is_empty() {
+            break;
+        }
+
+        work.listed += level.len();
+
+        // An object stream is decoded for the first entry in it, and has to be there for the rest.
+        // Of the first, one may be in a stream that was being decoded for another's resources.
+        let mut streams = FxHashSet::default();
+        let (first, mut rest): (Vec<_>, Vec<_>) = level.iter().partition(|id| {
+            xref.object_stream_of(**id)
+                .is_none_or(|s| streams.insert(s))
+        });
+        fetch_all(&first);
+        rest.append(&mut missed.lock().unwrap());
+        fetch_all(&rest);
+        missed.lock().unwrap().clear();
+
+        level = core::mem::take(&mut below.lock().unwrap().1);
+    }
+
+    work.fetched = fetched.into_inner();
+    work.decoded = xref.decoded_for_fetching();
+    work
+}
+
+// What `fetch_pages` did, for the tests.
+#[cfg(all(feature = "std", not(target_family = "wasm")))]
+#[derive(Default)]
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) struct FetchWork {
+    pub(crate) listed: usize,
+    pub(crate) fetched: usize,
+    pub(crate) decoded: usize,
+}
+
+#[cfg(test)]
+pub(crate) fn fetch_work(xref: &XRef) -> FetchWork {
+    let pages = xref.get::<Dict<'_>>(xref.trailer_data().pages_ref).unwrap();
+    fetch_pages(&pages, xref)
 }
 
 fn resolve_pages<'a>(

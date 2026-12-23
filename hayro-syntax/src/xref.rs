@@ -369,6 +369,48 @@ impl XRef {
         &DUMMY_XREF
     }
 
+    // The same table, for reading objects ahead: it is never repaired through this, and object
+    // streams are kept apart, as a repair may change them.
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    pub(crate) fn for_fetching(&self) -> Self {
+        match &self.0 {
+            Inner::Dummy => Self(Inner::Dummy),
+            Inner::Some(r) => {
+                let mut repr = (**r).clone();
+                repr.data = Arc::new(r.data.for_fetching());
+                Self(Inner::Some(Arc::new(repr)))
+            }
+        }
+    }
+
+    fn is_for_fetching(&self) -> bool {
+        match &self.0 {
+            Inner::Dummy => false,
+            Inner::Some(r) => r.data.is_for_fetching(),
+        }
+    }
+
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    pub(crate) fn decoded_for_fetching(&self) -> usize {
+        match &self.0 {
+            Inner::Dummy => 0,
+            Inner::Some(r) => r.data.begun(),
+        }
+    }
+
+    // The number of the object stream that `id` is in, if any.
+    #[cfg(all(feature = "std", not(target_family = "wasm")))]
+    pub(crate) fn object_stream_of(&self, id: ObjectIdentifier) -> Option<u32> {
+        let Inner::Some(r) = &self.0 else {
+            return None;
+        };
+
+        match r.map.get().xref_map.get(&id)? {
+            EntryType::Normal(_) => None,
+            EntryType::ObjStream(stream, _) => Some(*stream),
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         match &self.0 {
             Inner::Dummy => 0,
@@ -578,7 +620,7 @@ impl XRef {
     where
         T: ObjectLike<'a>,
     {
-        if was_repaired {
+        if was_repaired || self.is_for_fetching() {
             None
         } else {
             self.repair();
